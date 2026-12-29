@@ -310,3 +310,65 @@ export function expandTokens(
   }
   return out;
 }
+
+function matchingForms(items: readonly string[], stems: ReadonlySet<string>, tokenize: Tokenize): string[] {
+  return [...new Set(items.filter((item) => spells(item, stems, tokenize)))];
+}
+
+function entityOntologyBlocks(schema: ParsedSchema, stems: ReadonlySet<string>, tokenize: Tokenize): string[] {
+  const synLines: string[] = [];
+  const defLines: string[] = [];
+  for (const entity of schema.entities) {
+    const matched = matchingForms(entity.synonyms, stems, tokenize);
+    if (matched.length) synLines.push(`- ${entity.name}: ${matched.join(", ")}`);
+    for (const definition of entity.definitions) {
+      const matchedSyns = matchingForms(definition.synonyms, stems, tokenize);
+      if (!spells(definition.name, stems, tokenize) && !matchedSyns.length) continue;
+      let detail = `${definition.name} (${entity.name}): ${definition.expression}`;
+      if (definition.description) detail += `. ${definition.description}`;
+      if (matchedSyns.length) detail += `. synonyms: ${matchedSyns.join(", ")}`;
+      defLines.push(`- ${detail}`);
+    }
+  }
+  return [
+    ...(synLines.length ? [`Matched entity synonyms in this text:\n${synLines.join("\n")}`] : []),
+    ...(defLines.length ? [`Matched definitions in this text:\n${defLines.join("\n")}`] : []),
+  ];
+}
+
+function relationOntologyBlocks(schema: ParsedSchema, stems: ReadonlySet<string>, tokenize: Tokenize): string[] {
+  const relLines: string[] = [];
+  for (const relation of schema.relations) {
+    const matched = matchingForms(relation.synonyms, stems, tokenize);
+    if (matched.length) relLines.push(`- ${normalizeRelType(relation.type)}: ${matched.join(", ")}`);
+  }
+  return relLines.length ? [`Matched relation synonyms in this text:\n${relLines.join("\n")}`] : [];
+}
+
+/**
+ * Render schema synonyms and definitions that match a text chunk as compact extraction guidance.
+ *
+ * Only synonyms and definitions whose surface form is spelled by the chunk are included, keeping prompt overhead
+ * bounded to terms relevant to the chunk. The existing entity and relation catalog is untouched.
+ *
+ * @param schema (ParsedSchema | null): the schema, or null for no guidance.
+ * @param text (string): the chunk text.
+ * @param kind ("entities" | "relations"): the extraction pass.
+ * @param tokenize (Tokenize): splits text into content tokens.
+ * @return (string): the guidance block, or an empty string when no ontology term matches the chunk.
+ */
+export function renderChunkOntology(
+  schema: ParsedSchema | null,
+  text: string,
+  kind: "entities" | "relations",
+  tokenize: Tokenize,
+): string {
+  if (schema === null || !text) return "";
+  const stems = new Set([...tokenize(text)].map(stem));
+  if (!stems.size) return "";
+  const blocks =
+    kind === "entities"
+      ? entityOntologyBlocks(schema, stems, tokenize)
+      : relationOntologyBlocks(schema, stems, tokenize);
+  return blocks.join("\n\n");
+}

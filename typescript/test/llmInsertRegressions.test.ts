@@ -11,6 +11,8 @@ import {
   PreferencesOut,
   RelationsOut,
   relationId,
+  SelfGraph,
+  SQLiteStore,
 } from "../src/index.js";
 import { setLogger } from "../src/internal/log.js";
 import { toIso } from "../src/internal/time.js";
@@ -695,5 +697,95 @@ it("1284 a failed extraction call is logged", async () => {
     expect(logged).toEqual([`extraction_partial_failure: ${message}`]);
   } finally {
     setLogger(previous);
+  }
+});
+
+it("ontology extraction adds only matching synonyms and definitions per chunk", async () => {
+  const schema = {
+    entities: [
+      {
+        name: "Company",
+        synonyms: ["employer", "vendor"],
+        definitions: [
+          {
+            name: "Churn",
+            expression: "status = 'cancelled'",
+            description: "Account that stopped paying",
+            synonyms: ["attrition", "dropoff"],
+          },
+        ],
+      },
+      { name: "Person", synonyms: ["staff member"] },
+    ],
+    relations: [{ type: "WORKS_AT", synonyms: ["employed by", "retained by"] }],
+  };
+  const text = "Ann is employed by an employer facing attrition.\n\nThe weather is sunny.";
+  const recording = () => {
+    const calls: Array<[string, string]> = [];
+    const llm: LLMClient = {
+      async generate({ user, output }) {
+        const fields = (output as unknown as { shape: Record<string, unknown> }).shape;
+        const kind = Object.keys(fields)[0]!;
+        calls.push([kind, user]);
+        return { [kind]: [] } as never;
+      },
+    };
+    return { llm, calls };
+  };
+
+  const plainRec = recording();
+  const plain = new SelfGraph(new SQLiteStore(":memory:"), { schema, llm: plainRec.llm, extraction: "llm" });
+  const guidedRec = recording();
+  const guided = new SelfGraph(new SQLiteStore(":memory:"), {
+    schema,
+    llm: guidedRec.llm,
+    extraction: "llm",
+    llm_tasks: { entities: { ontology: true }, relations: { ontology: true } },
+  });
+  try {
+    await plain.insert.text(text, { source_id: "note", chunk_size: 10, chunk_overlap: 0 });
+    expect(plainRec.calls.some(([, user]) => user.includes("Matched "))).toBe(false);
+
+    await guided.insert.text(text, { source_id: "note", chunk_size: 10, chunk_overlap: 0 });
+    const byPass = new Map<string, string[]>();
+    for (const [kind, user] of guidedRec.calls) {
+      byPass.set(kind, [...(byPass.get(kind) ?? []), user]);
+    }
+    const [entFirst, entSecond] = byPass.get("entities")!;
+    expect(entFirst).toContain("Matched entity synonyms in this text:\n- Company: employer");
+    expect(entFirst).not.toContain("vendor");
+    expect(entFirst).not.toContain("staff member");
+    expect(entFirst).toContain(
+      "Matched definitions in this text:\n" +
+        "- Churn (Company): status = 'cancelled'. Account that stopped paying. synonyms: attrition",
+    );
+    expect(entFirst).not.toContain("dropoff");
+    expect(entSecond).not.toContain("Matched ");
+
+    const [relFirst, relSecond] = byPass.get("relations")!;
+    expect(relFirst).toContain("Matched relation synonyms in this text:\n- WORKS_AT: employed by");
+    expect(relFirst).not.toContain("retained by");
+    expect(relSecond).not.toContain("Matched ");
+    expect(
+      [...(byPass.get("preferences") ?? []), ...(byPass.get("decisions") ?? [])].some((u) => u.includes("Matched ")),
+    ).toBe(false);
+
+    expect(
+      () =>
+        new SelfGraph(new SQLiteStore(":memory:"), {
+          llm: plainRec.llm,
+          llm_tasks: { entities: { ontology: "yes" as never } },
+        }),
+    ).toThrow("must be an object with optional enabled");
+    expect(
+      () =>
+        new SelfGraph(new SQLiteStore(":memory:"), {
+          llm: plainRec.llm,
+          llm_tasks: { preferences: { ontology: true } },
+        }),
+    ).toThrow("must be an object with optional enabled");
+  } finally {
+    await plain.close();
+    await guided.close();
   }
 });

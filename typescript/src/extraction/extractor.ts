@@ -9,7 +9,7 @@ import { traced } from "../internal/tracing.js";
 import { LETTER_CLASS, lower } from "../internal/unicode.js";
 import { EDGE_TYPES, preferenceStanceOf } from "../labels.js";
 import { rateLimited, resolveLlm, summarizeError } from "../llm/index.js";
-import { checkLlmTasks, extractionTasks, type LLMTask, QUOTED_PASSES } from "../llm/tasks.js";
+import { checkLlmTasks, extractionTasks, type LLMTask, ONTOLOGY_PASSES, QUOTED_PASSES } from "../llm/tasks.js";
 import {
   Extraction,
   ExtractionInstructions,
@@ -30,7 +30,9 @@ import {
 import { foldWarning, rejectReservedRelType, validateEntityIdentity, validateStrength } from "../ops.js";
 import type { Extractor, LLMClient } from "../protocols.js";
 import { locateQuote } from "../provenance.js";
+import { tokens } from "../retrieval.js";
 import { canonicalEntityType, canonicalizeTypes, type ParsedSchema, renderSchemaCatalog } from "../schema.js";
+import { renderChunkOntology } from "../terms.js";
 import {
   checkOptions,
   keysOf,
@@ -809,6 +811,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
   heldTitles: Set<string> = new Set();
   heldFacts: HeldFact[] = [];
   private readonly quoted: ReadonlySet<ObjectType>;
+  private readonly ontology: ReadonlySet<ObjectType>;
 
   /**
    * Extract entities, relations, preferences, and decisions from text with an LLM, chunk by chunk.
@@ -823,6 +826,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     const tasks = checkLlmTasks(options.llm_tasks);
     this.models = extractionTasks(tasks, this.llm, llm);
     this.quoted = new Set(QUOTED_PASSES.filter((name) => tasks[name]?.quotes));
+    this.ontology = new Set(ONTOLOGY_PASSES.filter((name) => tasks[name]?.ontology));
     this.options = {
       prompts: parseOrThrow(ExtractionPrompts.nullish(), options.prompts, "prompts"),
       instructions: parseOrThrow(ExtractionInstructions.nullish(), options.instructions, "instructions"),
@@ -877,6 +881,10 @@ export class LLMExtractor extends WarningSink implements Extractor {
     let instruction = effectiveInstruction(objectType, this.options.instructions, this.options.call_instructions);
     const catalog = this.catalogs[objectType] ?? "";
     if (catalog) instruction = instruction ? `${instruction}\n\n${catalog}` : catalog;
+    if (this.ontology.has(objectType) && this.schema !== null && text) {
+      const guidance = renderChunkOntology(this.schema, text, objectType as "entities" | "relations", tokens);
+      if (guidance) instruction = instruction ? `${instruction}\n\n${guidance}` : guidance;
+    }
     if (this.quoted.has(objectType))
       instruction = instruction ? `${instruction}\n\n${QUOTE_INSTRUCTION}` : QUOTE_INSTRUCTION;
     return render(template, text, instruction, objectType);
@@ -892,7 +900,14 @@ export class LLMExtractor extends WarningSink implements Extractor {
       Object.entries(this.models).map(([kind, model]) => {
         if (model === null) return [kind, null];
         const id = (model as { model_id?: unknown }).model_id;
-        return [kind, { model: typeof id === "string" ? id : null, prompts: this.messages(kind as ObjectType, "") }];
+        return [
+          kind,
+          {
+            model: typeof id === "string" ? id : null,
+            prompts: this.messages(kind as ObjectType, ""),
+            ...(this.ontology.has(kind as ObjectType) ? { ontology: true } : {}),
+          },
+        ];
       }),
     );
   }

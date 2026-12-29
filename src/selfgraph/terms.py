@@ -13,6 +13,7 @@ __all__ = [
     "expand_tokens",
     "grounded_terms",
     "relation_phrases",
+    "render_chunk_ontology",
     "schema_forms",
     "spells",
     "stem",
@@ -298,3 +299,52 @@ def expand_tokens(tokens: set[str], schema: Schema | None, tokenize: Tokenize) -
                 if any(t.name in types for t in _lineage(entity, index)):
                     out |= tokenize(entity.name)
     return out
+
+
+def render_chunk_ontology(schema: Schema | None, text: str, kind: str, tokenize: Tokenize) -> str:
+    """Render schema synonyms and definitions that match a text chunk as compact extraction guidance.
+
+    Only synonyms and definitions whose surface form is spelled by the chunk are included, keeping prompt overhead
+    bounded to terms relevant to the chunk. The existing entity and relation catalog is untouched.
+
+    @param schema (Schema | None): the schema, or None for no guidance.
+    @param text (str): the chunk text.
+    @param kind (str): the extraction pass, "entities" or "relations".
+    @param tokenize (Tokenize): splits text into content tokens.
+    @return (str): the guidance block, or an empty string when no ontology term matches the chunk.
+    """
+    if schema is None or not text:
+        return ""
+    stems = {stem(t) for t in tokenize(text)}
+    if not stems:
+        return ""
+    blocks: list[str] = []
+    if kind == "entities":
+        syn_lines = []
+        def_lines = []
+        for entity in schema.entities:
+            matched = list(dict.fromkeys(s for s in entity.synonyms if spells(s, stems, tokenize)))
+            if matched:
+                syn_lines.append(f"- {entity.name}: {', '.join(matched)}")
+            for definition in entity.definitions:
+                matched_syns = list(dict.fromkeys(s for s in definition.synonyms if spells(s, stems, tokenize)))
+                if spells(definition.name, stems, tokenize) or matched_syns:
+                    detail = f"{definition.name} ({entity.name}): {definition.expression}"
+                    if definition.description:
+                        detail += f". {definition.description}"
+                    if matched_syns:
+                        detail += f". synonyms: {', '.join(matched_syns)}"
+                    def_lines.append(f"- {detail}")
+        if syn_lines:
+            blocks.append("Matched entity synonyms in this text:\n" + "\n".join(syn_lines))
+        if def_lines:
+            blocks.append("Matched definitions in this text:\n" + "\n".join(def_lines))
+    elif kind == "relations":
+        rel_lines = []
+        for relation in schema.relations:
+            matched = list(dict.fromkeys(s for s in relation.synonyms if spells(s, stems, tokenize)))
+            if matched:
+                rel_lines.append(f"- {normalize_rel_type(relation.type)}: {', '.join(matched)}")
+        if rel_lines:
+            blocks.append("Matched relation synonyms in this text:\n" + "\n".join(rel_lines))
+    return "\n\n".join(blocks)

@@ -487,6 +487,35 @@ model gave, the `source_id` and `chunk_id`, and a `reason`:
 
 To store a held fact anyway, pass it to `insert.facts` with its own evidence.
 
+### Including matching schema ontology terms
+
+By default, the LLM extraction prompt lists entity types with descriptions and
+aliases, and relation types with their endpoint types and property rules. Set
+`ontology` on the `entities` or `relations` pass in `llm_tasks` to also append
+only the schema `synonyms` (and, on `entities`, `definitions`) whose surface
+form matches the current chunk. The option makes no extra LLM call, adds zero
+tokens when a chunk matches nothing, and does not change ids or stored encoding.
+
+```python
+graph = SelfGraph(
+    store=store,
+    schema=schema,
+    llm=llm,
+    llm_tasks={"entities": {"ontology": True}, "relations": {"ontology": True}},
+)
+```
+
+```typescript
+const graph = new SelfGraph(store, {
+  schema,
+  llm,
+  llm_tasks: { entities: { ontology: true }, relations: { ontology: true } },
+});
+```
+
+Turning `ontology` on or off changes the extraction settings, so the next
+`insert.text` or `sync` of a stored text extracts it again.
+
 #### Your own client or extractor
 
 `llm` also takes your own client. It is any object with an async

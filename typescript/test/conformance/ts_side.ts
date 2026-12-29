@@ -199,7 +199,7 @@ import { parseDoc } from "../../src/stores/docRows.js";
 import { scopedDatabase } from "../../src/stores/hydradb.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
 import { nodeCert, nodePort, nodeVolume, startCommand, writeNode } from "../../src/stores/localHydradb.js";
-import { expandTokens, schemaForms } from "../../src/terms.js";
+import { expandTokens, renderChunkOntology, schemaForms } from "../../src/terms.js";
 import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
 import { diffPages, diffWindows } from "./diff.js";
@@ -1386,6 +1386,7 @@ export function schemaWarnings(): {
   irregular_tables: string[];
   term_forms: unknown;
   terms: unknown[];
+  chunk_ontology: string[];
   shared_term_forms: unknown;
   shared_synonym_term_forms: unknown;
   shared_terms: string[][];
@@ -1689,6 +1690,11 @@ export function schemaWarnings(): {
       [...expandTokens(tokens(q), sharedSchema, tokens)].sort(comparePy),
     ),
     terms: TERM_QUESTIONS.map((q) => [...expandTokens(tokens(q), terms, tokens)].sort(comparePy)),
+    chunk_ontology: (["entities", "relations"] as const).flatMap((kind) =>
+      ["An employer checked staff size.", "She is employed by a firm.", "Nothing matches here."].map((text) =>
+        renderChunkOntology(terms, text, kind, tokens),
+      ),
+    ),
     falkor_credentials: falkorCredentialCases(),
     hydradb_scopes: hydradbScopeCases(),
     llm_prefix_errors: llmPrefixErrors(),

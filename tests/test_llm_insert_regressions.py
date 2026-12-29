@@ -1,7 +1,7 @@
 import pytest
 from helpers import FakeLLM, fresh_graph, run
 
-from selfgraph import ExtractionError, HeldFact, relation_id
+from selfgraph import ExtractionError, HeldFact, LLMExtractor, Schema, ValidationError, relation_id
 from selfgraph._ops import restated_by_held
 from selfgraph.errors import HINTS
 
@@ -402,3 +402,75 @@ def test_a_held_fact_does_not_retire_the_same_fact_an_older_version_stated():
     assert second.source_diff.retired == [gone]
     assert [(r.id, r.properties) for r in run(g.relations.list()).items] == [(kept, {"role": "cook"})]
     assert run(g.entities.get("thing:ann")).properties == {}
+
+
+def test_ontology_extraction_adds_only_matching_terms_per_chunk():
+    schema = {
+        "entities": [
+            {
+                "name": "Company",
+                "synonyms": ["employer", "vendor"],
+                "definitions": [
+                    {
+                        "name": "Churn",
+                        "expression": "status = 'cancelled'",
+                        "description": "Account that stopped paying",
+                        "synonyms": ["attrition", "dropoff"],
+                    }
+                ],
+            },
+            {"name": "Person", "synonyms": ["staff member"]},
+        ],
+        "relations": [{"type": "WORKS_AT", "synonyms": ["employed by", "retained by"]}],
+    }
+    text = "Ann is employed by an employer facing attrition.\n\nThe weather is sunny."
+    plain = fresh_graph("ontology-off", schema=schema, llm=FakeLLM(), extraction="llm")
+    run(plain.insert.text(text, source_id="note", chunk_size=10, chunk_overlap=0))
+    assert not any("Matched " in user for _, _, user in plain._llm.calls)
+    parsed_schema = Schema.model_validate(schema)
+    plain_settings = LLMExtractor(FakeLLM(), schema=parsed_schema).settings()
+    assert all("ontology" not in (v or {}) for v in plain_settings.values())
+
+    guided = fresh_graph(
+        "ontology-on",
+        schema=schema,
+        llm=FakeLLM(),
+        extraction="llm",
+        llm_tasks={"entities": {"ontology": True}, "relations": {"ontology": True}},
+    )
+    run(guided.insert.text(text, source_id="note", chunk_size=10, chunk_overlap=0))
+    settings = LLMExtractor(
+        FakeLLM(),
+        schema=parsed_schema,
+        llm_tasks={"entities": {"ontology": True}, "relations": {"ontology": True}},
+    ).settings()
+    assert settings["entities"]["ontology"] is True
+    assert settings["relations"]["ontology"] is True
+    assert "ontology" not in settings["preferences"]
+    assert "ontology" not in settings["decisions"]
+
+    by_pass: dict[str, list[str]] = {}
+    for name, _, user in guided._llm.calls:
+        by_pass.setdefault(name, []).append(user)
+
+    ent_first, ent_second = by_pass["_EntitiesOut"][:2]
+    assert "Matched entity synonyms in this text:\n- Company: employer" in ent_first
+    assert "vendor" not in ent_first
+    assert "staff member" not in ent_first
+    assert (
+        "Matched definitions in this text:\n"
+        "- Churn (Company): status = 'cancelled'. Account that stopped paying. synonyms: attrition" in ent_first
+    )
+    assert "dropoff" not in ent_first
+    assert "Matched " not in ent_second
+
+    rel_first, rel_second = by_pass["_RelationsOut"][:2]
+    assert "Matched relation synonyms in this text:\n- WORKS_AT: employed by" in rel_first
+    assert "retained by" not in rel_first
+    assert "Matched " not in rel_second
+    assert not any("Matched " in user for user in by_pass["_PreferencesOut"] + by_pass["_DecisionsOut"])
+
+    with pytest.raises(ValidationError, match="must be an object with optional enabled"):
+        fresh_graph("ontology-bad-type", llm=FakeLLM(), llm_tasks={"entities": {"ontology": "yes"}})
+    with pytest.raises(ValidationError, match="must be an object with optional enabled"):
+        fresh_graph("ontology-bad-pass", llm=FakeLLM(), llm_tasks={"preferences": {"ontology": True}})

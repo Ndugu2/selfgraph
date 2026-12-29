@@ -146,6 +146,10 @@ also pass existing client objects or create a library-backed embedder with
 The `relations`, `preferences`, and `decisions` passes also take `quotes`. Set it to
 `true` to [check each fact against a quote](inserting.md#checking-facts-against-a-quote).
 
+The `entities` and `relations` passes also take `ontology`. Set it to `true` to
+include matching schema `synonyms` and `definitions` for each chunk in the
+extraction prompt without changing the default prompt, ids, or stored data.
+
 The extraction passes use `llm` as their fallback. On the LLM extraction tier
 all four passes start enabled. Setting any pass to `enabled: true` selects LLM
 extraction by default, so provide a model for each remaining enabled pass or

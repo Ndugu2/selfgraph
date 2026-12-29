@@ -156,7 +156,7 @@ from selfgraph.stores._local import _write_node, node_port
 from selfgraph.stores.hydradb import _scoped_database
 from selfgraph.stores.kuzu import _check_kuzu_version, _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
-from selfgraph.terms import expand_tokens, schema_forms
+from selfgraph.terms import expand_tokens, render_chunk_ontology, schema_forms
 
 LENIENT_EVENT_TIMES = [
     "9999-12-31T23:59:59-14:00",
@@ -1481,6 +1481,16 @@ def schema_warnings():
             sorted(expand_tokens(_tokens(q), terms, _tokens))
             for terms in [Schema.model_validate(TERMS_SPEC)]
             for q in TERM_QUESTIONS
+        ],
+        "chunk_ontology": [
+            render_chunk_ontology(terms, text, kind, _tokens)
+            for terms in [Schema.model_validate(TERMS_SPEC)]
+            for kind in ("entities", "relations")
+            for text in (
+                "An employer checked staff size.",
+                "She is employed by a firm.",
+                "Nothing matches here.",
+            )
         ],
         "error_hints": HINTS,
         "extraction_prompts": DEFAULT_PROMPTS.model_dump(),

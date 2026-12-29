@@ -28,7 +28,7 @@ from .._tracing import traced
 from .._unicode import LETTER_CLASS, LazyPattern, lower
 from ..errors import ExtractionError, SetupError, ValidationError
 from ..llm.base import rate_limited, resolve_llm, summarize_error
-from ..llm.tasks import LLMTasks, check_llm_tasks, extraction_models
+from ..llm.tasks import ONTOLOGY_PASSES, LLMTasks, check_llm_tasks, extraction_models
 from ..models import (
     LLM_CONCURRENCY,
     DecisionTraceInput,
@@ -48,6 +48,7 @@ from ..models import (
 )
 from ..protocols import LLMClient
 from ..schema import Schema, canonical_entity_type, canonicalize_types, render_schema_catalog
+from ..terms import render_chunk_ontology
 from .chunking import Chunk, Chunking, chunk_by
 from .prompts import QUOTE_INSTRUCTION, check_prompts, effective_instruction, effective_prompt, render
 
@@ -427,6 +428,7 @@ class LLMExtractor(_WarningSink):
         tasks = check_llm_tasks(llm_tasks)
         self._models = extraction_models(tasks, self._llm, llm)
         self._quoted = {name for name in _QUOTED if tasks.get(name, {}).get("quotes")}
+        self._ontology = {name for name in ONTOLOGY_PASSES if tasks.get(name, {}).get("ontology")}
         self._schema = schema
         self._source_id = source_id
         self._chunking = chunking
@@ -451,6 +453,12 @@ class LLMExtractor(_WarningSink):
         catalog = self._catalogs.get(object_type, "")
         if catalog:
             instruction = f"{instruction}\n\n{catalog}" if instruction else catalog
+        if object_type in self._ontology and self._schema is not None and text:
+            from ..retrieval import _tokens
+
+            ontology = render_chunk_ontology(self._schema, text, object_type, _tokens)
+            if ontology:
+                instruction = f"{instruction}\n\n{ontology}" if instruction else ontology
         if object_type in self._quoted:
             instruction = f"{instruction}\n\n{QUOTE_INSTRUCTION}" if instruction else QUOTE_INSTRUCTION
         return render(template, text=text, instructions=instruction, name=object_type)
@@ -466,6 +474,7 @@ class LLMExtractor(_WarningSink):
             else {
                 "model": model_id if isinstance(model_id := getattr(model, "model_id", None), str) else None,
                 "prompts": list(self._messages(kind, "")),
+                **({"ontology": True} if kind in self._ontology else {}),
             }
             for kind, model in self._models.items()
         }
