@@ -2495,6 +2495,48 @@ def _dated_decisions(decisions: Iterable[DecisionTrace]) -> set[str]:
     return {d.id for d in active}
 
 
+def _decision_rank(
+    d: DecisionTrace, dist: dict[str, int], unsourced: Collection[str], dated: Collection[str]
+) -> tuple[int, bool, bool, float]:
+    """Rank a decision by entity distance, trust, and effective time.
+
+    @param d (DecisionTrace): the decision.
+    @param dist (dict[str, int]): each entity's closeness rank to the query.
+    @param unsourced (Collection[str]): decision ids without evidence.
+    @param dated (Collection[str]): current decision ids that include their effective date.
+    @return (tuple[int, bool, bool, float]): the decision's sort keys.
+    """
+    marked = d.id in dated
+    return (
+        _nearest(d, dist),
+        d.id in unsourced,
+        not marked,
+        -_ops.effective_time(d).timestamp() if marked else 0.0,
+    )
+
+
+def _decision_line(d: DecisionTrace, names: dict[str, str], dated: Collection[str]) -> str:
+    """Format a decision record's prompt text.
+
+    @param d (DecisionTrace): the decision.
+    @param names (dict[str, str]): display names by entity id.
+    @param dated (Collection[str]): decision ids that include their effective date.
+    @return (str): the formatted line body.
+    """
+    parts = [f"Decision: {d.title}"]
+    if d.summary:
+        parts.append(f"summary {d.summary}")
+    if d.outcome_entity:
+        parts.append(f"outcome {names.get(d.outcome_entity, d.outcome_entity)}")
+    if passed := [names.get(a, a) for a in d.alternative_entities if a != d.outcome_entity]:
+        parts.append("alternatives " + ", ".join(passed))
+    if d.rationale:
+        parts.append(f"rationale {d.rationale}")
+    if d.id in dated:
+        parts.append(f"since {_effective_date(d)}")
+    return "; ".join(parts)
+
+
 async def _load(graph: SelfGraph, ns: str, known: dict[str, Entity], ids: Iterable[str]) -> None:
     """Read the entities not loaded yet into known, a batch of ids per query; a deleted one stays absent.
 
@@ -4274,17 +4316,7 @@ async def _assemble(
         )
 
     dated_decisions = _dated_decisions(decisions)
-
-    def decision_rank(d: DecisionTrace) -> tuple[int, bool, bool, float]:
-        marked = d.id in dated_decisions
-        return (
-            _nearest(d, dist),
-            d.id in unsourced,
-            not marked,
-            -_ops.effective_time(d).timestamp() if marked else 0.0,
-        )
-
-    for d in sorted(decisions, key=decision_rank):
+    for d in sorted(decisions, key=lambda d: _decision_rank(d, dist, unsourced, dated_decisions)):
         labels = ["reversed"] if d.status == "reversed" else []
         if d.id in unsourced:
             labels.append("unsourced")
