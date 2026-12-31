@@ -2347,6 +2347,83 @@ def test_saving_a_retired_dated_source_again_brings_its_relation_back():
     assert [r.id for r in run(g.relations.list()).items] == [relation_id(**WORKS)]
 
 
+def test_reinserting_new_text_for_a_retired_source_brings_back_dated_and_undated_relations():
+    for dated in ({}, {"event_time": "2025-01-01T00:00:00Z"}):
+        g = fresh_graph("sources")
+        facts = {"entities": PEOPLE[:2], "relations": [{**WORKS, **dated}]}
+        run(g.insert.text("Ann works at Acme.", source_id="note", facts=facts))
+        run(g.sources.retire("note"))
+
+        run(g.insert.text("Ann works at Acme again.", source_id="note", facts=facts))
+
+        items = run(g.relations.list()).items
+        assert len(items) == 1
+        assert items[0].id == relation_id(**WORKS)
+        if dated:
+            assert items[0].event_time == datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    g = fresh_graph("sources")
+    facts = {"entities": PEOPLE[:2], "relations": [{**WORKS, "event_time": "2025-01-01T00:00:00Z"}]}
+    run(g.insert.text("Ann works at Acme.", source_id="a", facts=facts))
+    run(g.insert.text("Ann left.", source_id="a", replace_source=True, facts={"entities": PEOPLE[:2], "relations": []}))
+    run(g.sources.retire("a"))
+    run(g.insert.text("Ann works at Acme.", source_id="b", facts=facts))
+    assert run(g.relations.list()).items == []
+
+
+def test_retired_with_source_returns_only_relations_retired_with_source_version():
+    g = fresh_graph("sources")
+    facts = {"entities": PEOPLE[:2], "relations": [{**WORKS, "event_time": "2025-01-01T00:00:00Z"}]}
+    run(g.insert.text("Ann works at Acme.", source_id="note", facts=facts))
+    run(g.sources.retire("note"))
+    works = relation_id(**WORKS)
+    edge = run(_ops._newest_edge(g.store, g.namespace, works, _ops._is_relation_type))
+    assert edge is not None
+
+    stored = {
+        works: edge,
+        "r2": {"props": {"is_current": False, "invalidated_by": "relation:rival"}},
+        "r3": {"props": {**edge["props"], "is_current": True}},
+        "r4": {"props": {**edge["props"], "invalidated_at": "2024-01-01T00:00:00+00:00"}},
+        "r5": {"props": {**edge["props"], "invalidated_known_at": "2024-01-01T00:00:00+00:00"}},
+    }
+    assert run(_ops._retired_with_source(g.store, g.namespace, stored)) == {works}
+
+    second = run(
+        g.insert.text(
+            "Ann works at Acme again.",
+            source_id="note",
+            replace_source=True,
+            facts={"entities": PEOPLE[:2], "relations": []},
+        )
+    )
+    stored["r6"] = {"props": {**edge["props"], "invalidated_by": second.source_version}}
+    assert run(_ops._retired_with_source(g.store, g.namespace, stored)) == {works}
+
+
+def test_reinserting_retired_dated_relation_respects_strict_max_count():
+    schema = Schema.model_validate(
+        {
+            "entities": [{"name": "Person"}, {"name": "Company"}],
+            "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
+        }
+    )
+    g = fresh_graph("sources-strict-max-count", schema=schema, schema_mode="strict", contradiction="warn")
+    acme = {"entities": PEOPLE[:2], "relations": [{**WORKS, "event_time": "2025-01-01T00:00:00Z"}]}
+    globex = {
+        "entities": [PEOPLE[0], PEOPLE[2]],
+        "relations": [{**WORKS, "to_entity": "company:globex", "event_time": "2025-02-01T00:00:00Z"}],
+    }
+    run(g.insert.text("Ann works at Acme.", source_id="a", facts=acme))
+    run(g.sources.retire("a"))
+    run(g.insert.text("Ann works at Globex.", source_id="b", facts=globex))
+
+    with pytest.raises(ValidationError):
+        run(g.insert.text("Ann works at Acme again.", source_id="a", facts=acme))
+
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:globex"]
+
+
 def _write_decision(g, step):
     """Run one step: who writes (a source id, hand, or edit for an update by hand) and the decision's summary, given
     as its rationale too, and outcome_entity, each - for none.
