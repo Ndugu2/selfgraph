@@ -12132,8 +12132,21 @@ async function nextPreference(
     !bySource(base.invalidated_by) &&
     (named === null || named.getTime() <= base.invalidated_at.getTime()) &&
     !(settle && (await standsAgain(runner, ns, base, undated)))
-  )
+  ) {
+    if (
+      settle &&
+      named !== null &&
+      named.getTime() < base.invalidated_at.getTime() &&
+      toIso(named) !== toIso(base.event_time)
+    ) {
+      props.is_current = false;
+      props.invalidated_by = base.invalidated_by;
+      props.invalidated_at = toIso(base.invalidated_at);
+      props.invalidated_known_at = toIso(createdAt);
+      return [base, props];
+    }
     return [base, null];
+  }
   return [base, props];
 }
 
@@ -12316,6 +12329,7 @@ async function writePreferenceBatch(
   const retired: EdgeWrite[] = [];
   const rows: EdgeWrite[] = [];
   const fresh = new Map<string, Props>();
+  const dated: Array<[string, Preference]> = [];
   const write = (p: Preference, props: Props): EdgeWrite => [
     preferenceEdgeType(p.stance),
     p.profile_id,
@@ -12347,7 +12361,14 @@ async function writePreferenceBatch(
     if (base?.is_current) {
       retired.push(write(next, { ...newestEdge(edges)!.props, is_current: false }));
       rows.push(write(next, props));
-    } else fresh.set(pid, props);
+      if (settle && props.event_time != null) dated.push([pid, next]);
+    } else if (props.is_current === false) {
+      rows.push(write(next, props));
+      if (settle && props.event_time != null) dated.push([pid, next]);
+    } else {
+      fresh.set(pid, props);
+      if (settle && props.event_time != null) dated.push([pid, next]);
+    }
   }
   const rivals = await keyRivals(runner, ns, settle ? [...fresh.keys()].map((pid) => stored.get(pid)!) : []);
   for (const [pid, pref] of stored) {
@@ -12375,7 +12396,258 @@ async function writePreferenceBatch(
     );
     await runner.createEdges(ns, L_PROFILE, L_ENTITY, [...retired, ...rows]);
   }
+  if (dated.length) await syncStanceIntervals(runner, ns, dated, stored, createdAt);
   return stored;
+}
+
+interface StanceRun {
+  start: Date;
+  gid: string;
+  stance: Stance;
+  props: Props;
+  end: Date | null;
+  nextGid: string | null;
+}
+
+const payloadKey = (props: Props): string =>
+  JSON.stringify([props.strength ?? null, props.about_entity ?? null, props.properties_json ?? "{}"]);
+
+/**
+ * Keep stance switches and payload changes, ending each entry at the next opposite stance.
+ *
+ * @param ordered (ReadonlyArray<[Date, string, Stance, Props]>): sorted events.
+ * @return (StanceRun[]): ordered interval entries.
+ */
+function collapseStanceEvents(ordered: ReadonlyArray<[Date, string, Stance, Props]>): StanceRun[] {
+  const kept: Array<[Date, string, Stance, Props]> = [];
+  const lastForId = new Map<string, string>();
+  let lastStance: Stance | null = null;
+  for (const [at, gid, stance, props] of ordered) {
+    const payload = payloadKey(props);
+    if (stance === lastStance && lastForId.get(gid) === payload) continue;
+    kept.push([at, gid, stance, props]);
+    lastForId.set(gid, payload);
+    lastStance = stance;
+  }
+  return kept.map(([start, gid, stance, props], i) => {
+    let end: Date | null = null;
+    let nextGid: string | null = null;
+    for (let j = i + 1; j < kept.length; j += 1) {
+      if (kept[j]![2] !== stance) {
+        end = kept[j]![0];
+        nextGid = kept[j]![1];
+        break;
+      }
+    }
+    return { start, gid, stance, props, end, nextGid };
+  });
+}
+
+/**
+ * Build ordered stance entries from opposing preferences, preserving payloads and skipping corrected starts.
+ *
+ * @param group (ReadonlyMap<string, EdgeRow[]>): stored edge versions keyed by preference id.
+ * @return (StanceRun[]): ordered entries, or empty when reconciliation is not needed.
+ */
+function stanceRuns(group: ReadonlyMap<string, EdgeRow[]>): StanceRun[] {
+  const decoded = new Map<string, Array<[EdgeRow, Preference]>>();
+  const stances = new Set<Stance>();
+  for (const [gid, edges] of group) {
+    const pairs = [...edges]
+      .sort((a, b) => revisionOf(a) - revisionOf(b))
+      .map((e): [EdgeRow, Preference] => [e, preferenceOf(e)]);
+    decoded.set(gid, pairs);
+    for (const [, ver] of pairs) stances.add(ver.stance);
+  }
+  if (stances.size < 2) return [];
+  const datedByStance = new Map<Stance, Set<string>>([...stances].map((s) => [s, new Set()]));
+  const stampedEvents: Array<[number, Date, number, string, Stance, Props]> = [];
+  for (const [gid, pairs] of decoded) {
+    const vers = pairs.map(([, ver]) => ver);
+    for (const [edge, ver] of pairs) {
+      if (ver.event_time !== null && correctedAway(ver.event_time, vers)) continue;
+      if (ver.event_time !== null) datedByStance.get(ver.stance)!.add(toIso(ver.event_time) ?? "");
+      stampedEvents.push([ver.created_at.getTime(), effectiveTime(ver), ver.revision, gid, ver.stance, edge.props]);
+    }
+  }
+  if (Math.min(...[...datedByStance.values()].map((s) => s.size)) < 2) return [];
+  stampedEvents.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+  const points = new Map<string, [Date, string, Stance, Props]>();
+  for (const [, at, , gid, stance, props] of stampedEvents) {
+    const ms = at.getTime();
+    for (const [k, val] of [...points.entries()]) {
+      if (val[0].getTime() === ms && val[1] !== gid && val[2] !== stance) points.delete(k);
+    }
+    points.set(JSON.stringify([ms, gid]), [at, gid, stance, props]);
+  }
+  const ordered = [...points.values()].sort((a, b) => a[0].getTime() - b[0].getTime() || comparePy(a[1], b[1]));
+  if (new Set(ordered.map(([at]) => at.getTime())).size < 2) return [];
+  return collapseStanceEvents(ordered);
+}
+
+/**
+ * Report whether stored versions already match every expected stance interval and payload.
+ *
+ * @param group (ReadonlyMap<string, EdgeRow[]>): stored edge versions keyed by preference id.
+ * @param runs (readonly StanceRun[]): expected entries.
+ * @return (boolean): true when every interval resolves to the expected ids and payloads.
+ */
+function runsMatch(group: ReadonlyMap<string, EdgeRow[]>, runs: readonly StanceRun[]): boolean {
+  const decoded = new Map([...group.entries()].map(([id, es]) => [id, es.map(preferenceOf)] as const));
+  const byId = new Map<string, StanceRun[]>();
+  for (const run of runs) {
+    const list = byId.get(run.gid);
+    if (list === undefined) byId.set(run.gid, [run]);
+    else list.push(run);
+  }
+  for (const [gid, intervals] of byId) {
+    const vers = decoded.get(gid)!;
+    for (const { start, end, props } of intervals) {
+      const picked = versionAsOf(vers, { valid: start, known: null });
+      if (picked === null) return false;
+      const wantProps = JSON.parse((props.properties_json as string | null) || "{}");
+      if (
+        !sameStrength(picked.strength, (props.strength as number | null | undefined) ?? null) ||
+        picked.about_entity !== ((props.about_entity as string | null | undefined) ?? null) ||
+        !deepEqual(picked.properties, wantProps)
+      )
+        return false;
+      if (end !== null && versionAsOf(vers, { valid: end, known: null }) !== null) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Read preference edge versions only for the affected (subject, key, value) slots.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param slots (ReadonlyArray<[string, string, string]>): distinct (subject_entity, key, value_entity) triples.
+ * @return (Promise<EdgeRow[]>): matching preference edge rows.
+ */
+async function loadSlotEdges(
+  runner: Runner,
+  ns: string,
+  slots: ReadonlyArray<[string, string, string]>,
+): Promise<EdgeRow[]> {
+  const edges: EdgeRow[] = [];
+  if (slots.length <= KEY_READS) {
+    for (const [subj, key, val] of slots) {
+      const filter = { from_label: L_PROFILE, to_label: null, to_id: val, equals: { key } };
+      edges.push(...(await edgesAt(runner, ns, filter, "from_in", [ids.profileId(subj)])));
+    }
+  } else {
+    const profiles = dedupList(slots.map(([subj]) => ids.profileId(subj)));
+    const keys = dedupList(slots.map(([, key]) => key));
+    for (const equals of keys.length <= KEY_READS ? keys.map((key) => ({ key })) : [null]) {
+      const filter = { from_label: L_PROFILE, to_label: null, equals };
+      edges.push(...(await edgesAt(runner, ns, filter, "from_in", profiles)));
+    }
+  }
+  const wanted = new Set(slots.map((slot) => JSON.stringify(slot)));
+  return edges.filter((e) => {
+    if (!isPreferenceType(e.type)) return false;
+    const p = preferenceOf(e);
+    return wanted.has(JSON.stringify([p.subject_entity, p.key, p.value_entity]));
+  });
+}
+
+/**
+ * Reconcile stored revisions when dated opposite stances arrive out of chronological order.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param dated (ReadonlyArray<[string, Preference]>): dated preferences written.
+ * @param stored (Map<string, Preference>): stored versions by id, updated in place.
+ * @param createdAt (Date): write timestamp.
+ */
+async function syncStanceIntervals(
+  runner: Runner,
+  ns: string,
+  dated: ReadonlyArray<[string, Preference]>,
+  stored: Map<string, Preference>,
+  createdAt: Date,
+): Promise<void> {
+  const slotMap = new Map<string, [string, string, string]>();
+  for (const [pid] of dated) {
+    const pref = stored.get(pid);
+    if (pref === undefined) continue;
+    const slot: [string, string, string] = [pref.subject_entity, pref.key, pref.value_entity];
+    slotMap.set(JSON.stringify(slot), slot);
+  }
+  const slots = [...slotMap.values()];
+  if (!slots.length) return;
+  const bySlot = new Map<string, Map<string, EdgeRow[]>>();
+  for (const edge of await loadSlotEdges(runner, ns, slots)) {
+    const pref = preferenceOf(edge);
+    const key = JSON.stringify([pref.subject_entity, pref.key, pref.value_entity]);
+    let group = bySlot.get(key);
+    if (group === undefined) {
+      group = new Map();
+      bySlot.set(key, group);
+    }
+    const list = group.get(pref.id);
+    if (list === undefined) group.set(pref.id, [edge]);
+    else list.push(edge);
+  }
+  const stamped = toIso(createdAt)!;
+  const retired: EdgeWrite[] = [];
+  const rows: EdgeWrite[] = [];
+  for (const [slotKey] of slotMap) {
+    const group = bySlot.get(slotKey);
+    if (group === undefined) continue;
+    const runs = stanceRuns(group);
+    if (!runs.length || runsMatch(group, runs)) continue;
+    const latestById = new Map<string, EdgeRow>();
+    const revs = new Map<string, number>();
+    const sourceRetired = new Set<string>();
+    for (const [gid, edges] of group) {
+      const latest = newestEdge(edges)!;
+      latestById.set(gid, latest);
+      revs.set(gid, revisionOf(latest));
+      if (!latest.props.is_current && bySource(latest.props.invalidated_by)) sourceRetired.add(gid);
+      if (latest.props.is_current) {
+        retired.push([latest.type, latest.from_id, latest.to_id, { ...latest.props, is_current: false }]);
+      }
+    }
+    const lastForGid = new Map<string, number>();
+    for (const [i, { gid }] of runs.entries()) lastForGid.set(gid, i);
+    for (let i = 0; i < runs.length; i += 1) {
+      const { start, gid, props: srcProps, end, nextGid } = runs[i]!;
+      const latest = latestById.get(gid)!;
+      const nextRev = (revs.get(gid) ?? 0) + 1;
+      revs.set(gid, nextRev);
+      const isLast = end === null && i === lastForGid.get(gid);
+      const keepRetired = isLast && sourceRetired.has(gid);
+      const entry: Props = {
+        ...srcProps,
+        revision: nextRev,
+        event_time: toIso(start),
+        is_current: isLast && !keepRetired,
+        invalidated_by: keepRetired ? latest.props.invalidated_by : end === null ? null : nextGid,
+        invalidated_at: keepRetired ? latest.props.invalidated_at : end === null ? null : toIso(end),
+        invalidated_known_at: keepRetired ? latest.props.invalidated_known_at : end === null ? null : stamped,
+        created_at: stamped,
+      };
+      rows.push([latest.type, latest.from_id, latest.to_id, entry]);
+      if (isLast) {
+        stored.set(
+          gid,
+          preferenceOf({ type: latest.type, from_id: latest.from_id, to_id: latest.to_id, props: entry }),
+        );
+      }
+    }
+  }
+  if (rows.length) {
+    precheckEdges(runner, ns, L_PROFILE, L_ENTITY, [...retired, ...rows]);
+    await schedule(
+      runner,
+      ns,
+      rows.map(([, , , props]) => props),
+    );
+    await runner.createEdges(ns, L_PROFILE, L_ENTITY, [...retired, ...rows]);
+  }
 }
 
 export interface CreatePreferenceArgs {
