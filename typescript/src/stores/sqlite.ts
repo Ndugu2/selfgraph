@@ -72,18 +72,38 @@ const KEY_SCHEMA = [
 const dirty = (row: string): string =>
   `INSERT INTO entity_terms_v6_dirty(ns, id) SELECT ${row}.ns, ${row}.id WHERE NOT EXISTS ` +
   `(SELECT 1 FROM entity_terms_v6_dirty WHERE ns = ${row}.ns AND id = ${row}.id);`;
-const TERMS = [
-  ...[
-    "entity_terms",
-    "entity_terms_v2",
-    "entity_terms_v3",
-    "entity_terms_v4",
-    "entity_terms_v5",
-    "entity_terms_v6",
-  ].flatMap((name) => [
+const RELEASED_TERMS = "entity_terms_v4";
+const RELEASED_NAMES = ["", "_dirty", "_insert", "_update", "_delete"].map((part) => `${RELEASED_TERMS}${part}`);
+const releasedDirty = (row: string): string => dirty(row).replaceAll("entity_terms_v6", RELEASED_TERMS);
+const releasedDrop = (part: string): string =>
+  `DELETE FROM ${RELEASED_TERMS}${part} WHERE ns = OLD.ns AND id = OLD.id;`;
+const RELEASED_UNKEPT =
+  `SELECT 1 AS x FROM sqlite_master WHERE name = '${RELEASED_TERMS}_delete' ` +
+  `AND instr(sql, 'DELETE FROM ${RELEASED_TERMS} ') = 0`;
+const KEEP_RELEASED = [
+  `DROP TRIGGER IF EXISTS ${RELEASED_TERMS}_update`,
+  `DROP TRIGGER IF EXISTS ${RELEASED_TERMS}_delete`,
+  `CREATE TRIGGER ${RELEASED_TERMS}_update AFTER UPDATE ON nodes WHEN OLD.label = '${L_ENTITY}' OR NEW.label = ` +
+    `'${L_ENTITY}' BEGIN ${releasedDrop("")} ${releasedDirty("OLD")} ${releasedDirty("NEW")} END`,
+  `CREATE TRIGGER ${RELEASED_TERMS}_delete AFTER DELETE ON nodes WHEN OLD.label = '${L_ENTITY}' ` +
+    `BEGIN ${releasedDrop("")} ${releasedDrop("_dirty")} END`,
+  `DELETE FROM ${RELEASED_TERMS} WHERE (ns, id) IN (SELECT ns, id FROM ${RELEASED_TERMS}_dirty)`,
+  `DELETE FROM ${RELEASED_TERMS}_dirty WHERE (ns, id) NOT IN (SELECT ns, id FROM nodes)`,
+];
+
+/**
+ * Write the statements that remove answer-key tables and their triggers.
+ *
+ * @param names (string[]): the table names.
+ * @return (string[]): the statements, which do nothing for a table that does not exist.
+ */
+const dropTermsNamed = (...names: string[]): string[] =>
+  names.flatMap((name) => [
     ...["", "_dirty"].map((part) => `DROP TABLE IF EXISTS ${name}${part}`),
     ...["insert", "update", "delete"].map((event) => `DROP TRIGGER IF EXISTS ${name}_${event}`),
-  ]),
+  ]);
+const TERMS = [
+  ...dropTermsNamed("entity_terms", "entity_terms_v2", "entity_terms_v3", "entity_terms_v5", "entity_terms_v6"),
   "CREATE TABLE entity_terms_v6(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) " +
     "WITHOUT ROWID",
   "CREATE INDEX entity_terms_v6_id ON entity_terms_v6(ns, id)",
@@ -377,6 +397,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   private indexed: ReadonlySet<string> = new Set();
   private keyed = false;
   private termed = false;
+  private readonly readOnly: boolean;
   private worded = false;
   private readonly chunked = new Map<string, number>();
   private readonly unindexed = new Map<string, number>();
@@ -404,6 +425,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     const sqlite = loadSqlite();
     this.path = databasePath(file) || ":memory:";
     const readOnly = options.read_only === true && this.path !== ":memory:";
+    this.readOnly = readOnly;
     if (readOnly && !existsSync(this.path)) throw missingStore(`no store exists at ${pyRepr(this.path)}`, "uri");
     try {
       if (this.path !== ":memory:" && !readOnly) mkdirSync(dirname(this.path), { recursive: true });
@@ -631,15 +653,25 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Tell whether the answer-key table of the last release still keeps the rows of changed and erased entities.
+   *
+   * @param names (ReadonlySet<unknown>): the table, index, and trigger names.
+   * @return (boolean): true when its triggers have to be replaced, never for a read-only file.
+   */
+  private releasedUnkept(names: ReadonlySet<unknown>): boolean {
+    if (this.readOnly || !RELEASED_NAMES.every((name) => names.has(name))) return false;
+    return this.rows(RELEASED_UNKEPT).length > 0;
+  }
+
+  /**
    * Create any missing tables and indexes, skipping optional ones on a read-only file, and key earlier entities.
    *
    * @return (Set<unknown>): the table and index names, read without the write lock when none is missing.
    */
   private ensureSchema(): Set<unknown> {
     const names = this.schemaNames();
-    if ([...SCHEMA_NAMES, ...TERM_NAMES, ...WORD_NAMES.map(([, name]) => name)].every((name) => names.has(name))) {
-      return names;
-    }
+    const needed = [...SCHEMA_NAMES, ...TERM_NAMES, ...WORD_NAMES.map(([, name]) => name)];
+    if (needed.every((name) => names.has(name)) && !this.releasedUnkept(names)) return names;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const stmt of SCHEMA) this.write(stmt);
@@ -659,6 +691,11 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       }
       if (!TERM_NAMES.every((name) => this.schemaNames().has(name))) {
         this.unlessReadOnly(() => this.createTerms());
+      }
+      if (this.releasedUnkept(this.schemaNames())) {
+        this.unlessReadOnly(() => {
+          for (const stmt of KEEP_RELEASED) this.write(stmt);
+        });
       }
       if (!WORD_NAMES.every(([, name]) => this.schemaNames().has(name))) {
         this.unlessReadOnly(() => {
@@ -749,9 +786,12 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
 
   /**
    * Create the answer-key table, filled from the stored entities, and the triggers that mark changed entities.
+   * The table of the last release stays for its open graphs, unless a part of it is missing.
    */
   private createTerms(): void {
-    for (const stmt of TERMS) this.write(stmt);
+    const names = this.schemaNames();
+    const released = RELEASED_NAMES.every((name) => names.has(name)) ? [] : dropTermsNamed(RELEASED_TERMS);
+    for (const stmt of [...released, ...TERMS]) this.write(stmt);
     for (const row of this.rows("SELECT ns, id, doc FROM nodes WHERE label = ?", [L_ENTITY])) {
       this.writeTerms(row.ns as string, new Map([[row.id as string, JSON.parse(row.doc as string) as Props]]));
     }

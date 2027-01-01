@@ -73,31 +73,41 @@ _DIRTY = (
     "INSERT INTO entity_terms_v6_dirty(ns, id) SELECT {0}.ns, {0}.id WHERE NOT EXISTS "
     "(SELECT 1 FROM entity_terms_v6_dirty WHERE ns = {0}.ns AND id = {0}.id);"
 )
+_RELEASED_TERMS = "entity_terms_v4"
+_RELEASED_NAMES = frozenset(f"{_RELEASED_TERMS}{part}" for part in ("", "_dirty", "_insert", "_update", "_delete"))
+_RELEASED_DIRTY = _DIRTY.replace("entity_terms_v6", _RELEASED_TERMS)
+_RELEASED_DROP = f"DELETE FROM {_RELEASED_TERMS}{{0}} WHERE ns = OLD.ns AND id = OLD.id;"
+_RELEASED_UNKEPT = (
+    f"SELECT 1 AS x FROM sqlite_master WHERE name = '{_RELEASED_TERMS}_delete' "
+    f"AND instr(sql, 'DELETE FROM {_RELEASED_TERMS} ') = 0"
+)
+_KEEP_RELEASED = (
+    f"DROP TRIGGER IF EXISTS {_RELEASED_TERMS}_update",
+    f"DROP TRIGGER IF EXISTS {_RELEASED_TERMS}_delete",
+    f"CREATE TRIGGER {_RELEASED_TERMS}_update AFTER UPDATE ON nodes WHEN OLD.label = '{L_ENTITY}' OR NEW.label = "
+    f"'{L_ENTITY}' BEGIN {_RELEASED_DROP.format('')} {_RELEASED_DIRTY.format('OLD')} "
+    f"{_RELEASED_DIRTY.format('NEW')} END",
+    f"CREATE TRIGGER {_RELEASED_TERMS}_delete AFTER DELETE ON nodes WHEN OLD.label = '{L_ENTITY}' "
+    f"BEGIN {_RELEASED_DROP.format('')} {_RELEASED_DROP.format('_dirty')} END",
+    f"DELETE FROM {_RELEASED_TERMS} WHERE (ns, id) IN (SELECT ns, id FROM {_RELEASED_TERMS}_dirty)",
+    f"DELETE FROM {_RELEASED_TERMS}_dirty WHERE (ns, id) NOT IN (SELECT ns, id FROM nodes)",
+)
+
+
+def _drop_terms_named(*names: str) -> tuple[str, ...]:
+    """Write the statements that remove answer-key tables and their triggers.
+
+    @param names (str): the table names.
+    @return (tuple[str, ...]): the statements, which do nothing for a table that does not exist.
+    """
+    return (
+        *(f"DROP TABLE IF EXISTS {name}{part}" for name in names for part in ("", "_dirty")),
+        *(f"DROP TRIGGER IF EXISTS {name}_{event}" for name in names for event in ("insert", "update", "delete")),
+    )
+
+
 _TERMS = (
-    *(
-        f"DROP TABLE IF EXISTS {name}{part}"
-        for name in (
-            "entity_terms",
-            "entity_terms_v2",
-            "entity_terms_v3",
-            "entity_terms_v4",
-            "entity_terms_v5",
-            "entity_terms_v6",
-        )
-        for part in ("", "_dirty")
-    ),
-    *(
-        f"DROP TRIGGER IF EXISTS {name}_{event}"
-        for name in (
-            "entity_terms",
-            "entity_terms_v2",
-            "entity_terms_v3",
-            "entity_terms_v4",
-            "entity_terms_v5",
-            "entity_terms_v6",
-        )
-        for event in ("insert", "update", "delete")
-    ),
+    *_drop_terms_named("entity_terms", "entity_terms_v2", "entity_terms_v3", "entity_terms_v5", "entity_terms_v6"),
     "CREATE TABLE entity_terms_v6(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) "
     "WITHOUT ROWID",
     "CREATE INDEX entity_terms_v6_id ON entity_terms_v6(ns, id)",
@@ -681,13 +691,21 @@ class SQLiteStore(AutoCommitStore):
     def _schema_names(self) -> set[str]:
         return {r["name"] for r in self._fetch("SELECT name FROM sqlite_master")}
 
+    def _released_unkept(self, names: set[str]) -> bool:
+        """Tell whether the answer-key table of the last release still keeps the rows of changed and erased entities.
+
+        @param names (set[str]): the table, index, and trigger names.
+        @return (bool): True when its triggers have to be replaced, never for a read-only file.
+        """
+        return not self._read_only and names >= _RELEASED_NAMES and bool(self._fetch(_RELEASED_UNKEPT))
+
     def _ensure_schema(self) -> set[str]:
         """Create any missing tables and indexes, skipping optional ones on a read-only file, and key earlier entities.
 
         @return (set[str]): the table and index names, read without the write lock when none is missing.
         """
         names = self._schema_names()
-        if names >= _SCHEMA_NAMES | _TERM_NAMES | _WORD_NAMES:
+        if names >= _SCHEMA_NAMES | _TERM_NAMES | _WORD_NAMES and not self._released_unkept(names):
             return names
         with self._atomic():
             for stmt in _SCHEMA:
@@ -707,6 +725,13 @@ class SQLiteStore(AutoCommitStore):
             if _TERM_NAMES - self._schema_names():
                 try:
                     self._create_terms()
+                except StoreError as exc:
+                    if exc.code != "read_only_store":
+                        raise
+            if self._released_unkept(self._schema_names()):
+                try:
+                    for stmt in _KEEP_RELEASED:
+                        self._execute(stmt)
                 except StoreError as exc:
                     if exc.code != "read_only_store":
                         raise
@@ -787,8 +812,12 @@ class SQLiteStore(AutoCommitStore):
         self._worded = names >= _WORD_NAMES
 
     def _create_terms(self) -> None:
-        """Create the answer-key table, filled from the stored entities, and the triggers that mark changed entities."""
-        for stmt in _TERMS:
+        """Create the answer-key table, filled from the stored entities, and the triggers that mark changed entities.
+
+        The table of the last release stays for its open graphs, unless a part of it is missing.
+        """
+        released = () if self._schema_names() >= _RELEASED_NAMES else _drop_terms_named(_RELEASED_TERMS)
+        for stmt in (*released, *_TERMS):
             self._execute(stmt)
         for row in self._fetch("SELECT ns, id, doc FROM nodes WHERE label = ?", (L_ENTITY,)):
             self._write_terms(row["ns"], {row["id"]: json.loads(row["doc"])})
