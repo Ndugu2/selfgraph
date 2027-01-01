@@ -3551,7 +3551,7 @@ export async function sqliteTurn(g: SelfGraph, [op, source, text, queries]: Turn
 function sqliteWaiting(path: string): unknown[] {
   const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
   const db = new sqlite.DatabaseSync(path);
-  const rows = db.prepare("SELECT ns, id FROM passage_chunks_v3_dirty ORDER BY ns, id").all();
+  const rows = db.prepare("SELECT ns, id FROM passage_chunks_v4_dirty ORDER BY ns, id").all();
   db.close();
   return rows.map((r) => [r.ns, r.id]);
 }
@@ -3566,9 +3566,9 @@ export function sqliteIndex(path: string): unknown[] {
   const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
   const db = new sqlite.DatabaseSync(path);
   const out = [
-    "SELECT c.*, o.words, o.stems FROM passage_chunks_v3 c JOIN passage_orders_v3 o ON o.chunk = c.no ORDER BY c.no",
-    "SELECT * FROM passage_words_v3 ORDER BY part, word, chunk",
-    "SELECT * FROM passage_vocabulary_v3 ORDER BY no",
+    "SELECT c.*, o.words, o.stems FROM passage_chunks_v4 c JOIN passage_orders_v4 o ON o.chunk = c.no ORDER BY c.no",
+    "SELECT * FROM passage_words_v4 ORDER BY part, word, chunk",
+    "SELECT * FROM passage_vocabulary_v4 ORDER BY no",
   ].map((sql) => db.prepare(sql).all());
   db.close();
   return out;

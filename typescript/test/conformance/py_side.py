@@ -2888,7 +2888,7 @@ def sqlite_waiting(path):
     """
     conn = sqlite3.connect(path)
     try:
-        return [list(r) for r in conn.execute("SELECT ns, id FROM passage_chunks_v3_dirty ORDER BY ns, id")]
+        return [list(r) for r in conn.execute("SELECT ns, id FROM passage_chunks_v4_dirty ORDER BY ns, id")]
     finally:
         conn.close()
 

@@ -79,13 +79,13 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
   };
   const waiting = (name: string): unknown => {
     const db = new sqlite!.DatabaseSync(join(dir, name));
-    const { n } = db.prepare("SELECT count(*) AS n FROM passage_chunks_v3_dirty").get()!;
+    const { n } = db.prepare("SELECT count(*) AS n FROM passage_chunks_v4_dirty").get()!;
     db.close();
     return n;
   };
   const markAll = (name: string, chunks: number): void => {
     const db = new sqlite!.DatabaseSync(join(dir, name));
-    db.exec("INSERT OR IGNORE INTO passage_chunks_v3_dirty(ns, id) SELECT ns, id FROM nodes WHERE label = 'Chunk'");
+    db.exec("INSERT OR IGNORE INTO passage_chunks_v4_dirty(ns, id) SELECT ns, id FROM nodes WHERE label = 'Chunk'");
     db.close();
     expect(waiting(name)).toBe(chunks);
   };
@@ -104,7 +104,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
   const indexed = (name: string): unknown[] => {
     const db = new sqlite!.DatabaseSync(join(dir, name));
     const rows = db
-      .prepare("SELECT no, id, (SELECT count(*) FROM passage_chunks_v3_dirty) AS n FROM passage_chunks_v3")
+      .prepare("SELECT no, id, (SELECT count(*) FROM passage_chunks_v4_dirty) AS n FROM passage_chunks_v4")
       .all();
     db.close();
     return rows;
@@ -144,7 +144,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     expect(edited).not.toEqual(before);
     await g.close();
     const db = new sqlite!.DatabaseSync(join(dir, "edits.sqlite"));
-    const names = db.prepare("SELECT type, name FROM sqlite_master WHERE name GLOB 'passage_*_v3*'").all();
+    const names = db.prepare("SELECT type, name FROM sqlite_master WHERE name GLOB 'passage_*_v4*'").all();
     expect(names.length).toBeGreaterThan(5);
     for (const { type, name } of names.reverse()) if (type !== "index") db.exec(`DROP ${type} IF EXISTS ${name}`);
     db.close();
@@ -238,14 +238,14 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     const [g, store] = open("numbered.sqlite");
     await store.initialize();
     const db = new sqlite!.DatabaseSync(join(dir, "numbered.sqlite"));
-    db.prepare("UPDATE passage_salt_v3 SET salt = ?").run(Uint8Array.from({ length: 16 }, (_, i) => i));
+    db.prepare("UPDATE passage_salt_v4 SET salt = ?").run(Uint8Array.from({ length: 16 }, (_, i) => i));
     await g.insert.text("invoice 日本", { source_id: "s" });
     expect((await store.passageIndex("words", ["invoice", "日本"]))![1].size).toBe(2);
     const held = db.prepare(
-      "SELECT v.word FROM passage_words_v3 w JOIN passage_vocabulary_v3 v ON v.no = w.word ORDER BY w.first",
+      "SELECT v.word FROM passage_words_v4 w JOIN passage_vocabulary_v4 v ON v.no = w.word ORDER BY w.first",
     );
     expect(held.all().map((r) => r.word)).toEqual([4592393271973, 15707920101857]);
-    expect(db.prepare("SELECT words FROM passage_orders_v3").get()!.words).toBe("1,1");
+    expect(db.prepare("SELECT words FROM passage_orders_v4").get()!.words).toBe("1,1");
     db.close();
     await g.close();
   });
@@ -260,7 +260,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
       if (add.alone) for (const { type, name } of mine) db.exec(`DROP ${type} IF EXISTS ${name}`);
       const rank = ["table", "index", "trigger"];
       for (const { sql } of named.sort((a, b) => rank.indexOf(a.type) - rank.indexOf(b.type))) {
-        db.exec(sql.replaceAll("_v3", `_v${add.version}`));
+        db.exec(sql.replaceAll("_v4", `_v${add.version}`));
       }
       db.exec(
         `INSERT INTO passage_chunks_v${add.version}(ns, id, version, identity, quoted, body, length) SELECT ns, id, ` +
@@ -269,7 +269,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
       );
     }
     const held = new Map<number, number>();
-    for (const version of [1, 2, 3, 4]) {
+    for (const version of [1, 2, 3, 4, 5]) {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(`passage_chunks_v${version}`)) continue;
       held.set(version, db.prepare(`SELECT count(*) AS n FROM passage_chunks_v${version}`).get()!.n as number);
     }
@@ -291,16 +291,16 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     const [again] = open("older.sqlite");
     expect(await answers(again)).toEqual(before);
     await again.close();
-    expect([...versions("older.sqlite").keys()]).toEqual([3]);
+    expect([...versions("older.sqlite").keys()]).toEqual([4]);
   });
 
-  it.each([2, 4])("keeps its index beside the one of a release with number %i", async (version) => {
+  it.each([3, 5])("keeps its index beside the one of a release with number %i", async (version) => {
     const [g] = open("both.sqlite");
     await load(g);
     const before = await answers(g);
     await g.close();
     const held = versions("both.sqlite", { version, alone: false });
-    expect(new Set(held.keys())).toEqual(new Set([3, version]));
+    expect(new Set(held.keys())).toEqual(new Set([4, version]));
     for (let i = 0; i < 3; i++) {
       const [again, store] = open("both.sqlite");
       const inner = store as unknown as { writeWords(ns: string, rows: unknown[]): void };
@@ -319,7 +319,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     const [g] = open("removed.sqlite");
     await load(g);
     const before = await answers(g);
-    expect([...versions("removed.sqlite", { version: 4, alone: true }).keys()]).toEqual([4]);
+    expect([...versions("removed.sqlite", { version: 5, alone: true }).keys()]).toEqual([5]);
     expect(await answers(g)).toEqual(before);
     await g.insert.text("the quokka policy", { source_id: "late" });
     expect((await g.search("quokka", { kinds: ["passage"] })).hits).toHaveLength(1);
@@ -327,7 +327,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     const [again, store] = open("removed.sqlite");
     await sameAsScan(again, store);
     await again.close();
-    expect([...versions("removed.sqlite").keys()].sort()).toEqual([3, 4]);
+    expect([...versions("removed.sqlite").keys()].sort()).toEqual([4, 5]);
   });
 
   it.each(["search", "retrieve", "retrieve by meaning"])(
@@ -348,7 +348,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
       let removed = 0;
       store.passageIndex = async (ns, words) => {
         const index = await read(ns, words);
-        if (index) removed += [...versions("middle.sqlite", { version: 4, alone: true }).keys()].length;
+        if (index) removed += [...versions("middle.sqlite", { version: 5, alone: true }).keys()].length;
         return index;
       };
       expect(await answer()).toEqual(before);
@@ -371,13 +371,13 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
       const found = numbers(words);
       const db = new sqlite!.DatabaseSync(join(dir, "freed.sqlite"));
       db.prepare("DELETE FROM nodes WHERE label = 'Chunk' AND id = ?").run(rows.get(old)!.id);
-      const word = db.prepare("INSERT INTO passage_vocabulary_v3(word) VALUES (77)").run().lastInsertRowid;
+      const word = db.prepare("INSERT INTO passage_vocabulary_v4(word) VALUES (77)").run().lastInsertRowid;
       const chunk =
-        "INSERT INTO passage_chunks_v3(ns, id, version, identity, quoted, body, length) " +
-        "SELECT ns, 'quokka', version, identity, quoted, body, length FROM passage_chunks_v3";
+        "INSERT INTO passage_chunks_v4(ns, id, version, identity, quoted, body, length) " +
+        "SELECT ns, 'quokka', version, identity, quoted, body, length FROM passage_chunks_v4";
       fresh = Number(db.prepare(chunk).run().lastInsertRowid);
-      db.prepare("INSERT INTO passage_words_v3 VALUES (0, ?, ?, 1, 0)").run(word, fresh);
-      db.prepare("INSERT INTO passage_orders_v3 VALUES (?, ?, ?)").run(fresh, String(word), new Uint8Array(2));
+      db.prepare("INSERT INTO passage_words_v4 VALUES (0, ?, ?, 1, 0)").run(word, fresh);
+      db.prepare("INSERT INTO passage_orders_v4 VALUES (?, ?, ?)").run(fresh, String(word), new Uint8Array(2));
       db.close();
       return found;
     };
@@ -492,8 +492,8 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     const rows = inner.rows.bind(store);
     const asked: string[] = [];
     inner.rows = (sql, params) => {
-      expect(sql.replace("_v3_dirty", "")).not.toMatch(/count\(\*\).* FROM passage_chunks_v3/);
-      if (sql.includes("SELECT chunk, first, n FROM passage_words_v3")) asked.push(sql);
+      expect(sql.replace("_v4_dirty", "")).not.toMatch(/count\(\*\).* FROM passage_chunks_v4/);
+      if (sql.includes("SELECT chunk, first, n FROM passage_words_v4")) asked.push(sql);
       return rows(sql, params);
     };
     for (let i = 0; i < 12; i++) {
@@ -581,7 +581,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     expect(waiting("batches.sqlite")).toBe(100);
     markAll("batches.sqlite", 1100);
     const reader = new sqlite!.DatabaseSync(join(dir, "batches.sqlite"));
-    const left = reader.prepare("SELECT count(*) AS n FROM passage_chunks_v3_dirty");
+    const left = reader.prepare("SELECT count(*) AS n FROM passage_chunks_v4_dirty");
     const seen = new Set<unknown>();
     const timer = setInterval(() => seen.add(left.get()!.n), 0);
     const [rows] = (await store.passageIndex("words", ["invoice"]))!;
@@ -648,7 +648,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     const [g, store] = open(file);
     await g.insert.text("invoice number one", { source_id: "one" });
     const other = new sqlite!.DatabaseSync(join(dir, file), { timeout: 0 });
-    const left = other.prepare("SELECT count(*) AS n FROM passage_chunks_v3_dirty");
+    const left = other.prepare("SELECT count(*) AS n FROM passage_chunks_v4_dirty");
     other.exec("CREATE TABLE beside(n)");
     const between: number[] = [];
     const timer = setInterval(() => {
@@ -693,7 +693,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     inner.rows = (sql, params) => {
       if (sql.startsWith("SELECT no, id, version")) {
         reads++;
-        if (rows("SELECT count(*) AS n FROM passage_chunks_v3_dirty")[0]!.n) stale.push(turns);
+        if (rows("SELECT count(*) AS n FROM passage_chunks_v4_dirty")[0]!.n) stale.push(turns);
         checked++;
       }
       return rows(sql, params);
@@ -718,7 +718,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     const marked: unknown[] = [];
     for (const label of ["Chunk", "Other", "Chunk"]) {
       db.prepare("UPDATE nodes SET label = ? WHERE id = ?").run(label, [...before.keys()][0]!);
-      marked.push(db.prepare("SELECT count(*) AS n FROM passage_chunks_v3_dirty").get()!.n);
+      marked.push(db.prepare("SELECT count(*) AS n FROM passage_chunks_v4_dirty").get()!.n);
       expect(await snapshot(store)).toEqual(label === "Chunk" ? before : new Map());
     }
     db.close();
@@ -845,10 +845,10 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     await g.insert.text("the first quokka", { source_id: "first" });
     expect(await hits()).toBe(1);
     const db = new sqlite!.DatabaseSync(join(dir, "parts.sqlite"));
-    db.exec("UPDATE sqlite_sequence SET seq = 3000 WHERE name = 'passage_chunks_v3'");
+    db.exec("UPDATE sqlite_sequence SET seq = 3000 WHERE name = 'passage_chunks_v4'");
     const parts = (): unknown[] =>
       db
-        .prepare("SELECT no FROM passage_parts_v3 ORDER BY no")
+        .prepare("SELECT no FROM passage_parts_v4 ORDER BY no")
         .all()
         .map((r) => r.no);
     await g.insert.text("the second quokka", { source_id: "second" });
@@ -868,7 +868,7 @@ describe.skipIf(!sqlite)("the SQLite passage index", () => {
     expect(waiting("removed.sqlite")).toBe(124);
     const db = new sqlite!.DatabaseSync(join(dir, "removed.sqlite"));
     const names = db
-      .prepare("SELECT type, name FROM sqlite_master WHERE name GLOB 'passage_*_v3*' AND type <> 'index'")
+      .prepare("SELECT type, name FROM sqlite_master WHERE name GLOB 'passage_*_v4*' AND type <> 'index'")
       .all();
     for (const { type, name } of names.sort((a, b) => ((a.type as string) < (b.type as string) ? 1 : -1))) {
       db.exec(`DROP ${type} IF EXISTS ${name}`);
