@@ -2511,28 +2511,6 @@ def _decision_rank(d: DecisionTrace, dist: dict[str, int], unsourced: Collection
     )
 
 
-def _decision_line(d: DecisionTrace, names: dict[str, str], dated: Collection[str]) -> str:
-    """Format a decision record's prompt text.
-
-    @param d (DecisionTrace): the decision.
-    @param names (dict[str, str]): display names by entity id.
-    @param dated (Collection[str]): decision ids that include their effective date.
-    @return (str): the formatted line body.
-    """
-    parts = [f"Decision: {d.title}"]
-    if d.summary:
-        parts.append(f"summary {d.summary}")
-    if d.outcome_entity:
-        parts.append(f"outcome {names.get(d.outcome_entity, d.outcome_entity)}")
-    if passed := [names.get(a, a) for a in d.alternative_entities if a != d.outcome_entity]:
-        parts.append("alternatives " + ", ".join(passed))
-    if d.rationale:
-        parts.append(f"rationale {d.rationale}")
-    if d.id in dated:
-        parts.append(f"since {_effective_date(d)}")
-    return "; ".join(parts)
-
-
 async def _load(graph: SelfGraph, ns: str, known: dict[str, Entity], ids: Iterable[str]) -> None:
     """Read the entities not loaded yet into known, a batch of ids per query; a deleted one stays absent.
 

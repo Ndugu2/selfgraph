@@ -4766,15 +4766,7 @@ async function assemble(
   const ordered = [...relations].sort((x, y) => {
     const [a0, a1, a2, a3, a4, a5, a6] = relRank(x);
     const [b0, b1, b2, b3, b4, b5, b6] = relRank(y);
-    return (
-      a0 - b0 ||
-      a1 - b1 ||
-      a2 - b2 ||
-      a3 - b3 ||
-      a4 - b4 ||
-      a5 - b5 ||
-      (a6 < b6 ? -1 : a6 > b6 ? 1 : 0)
-    );
+    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4 || a5 - b5 || (a6 < b6 ? -1 : a6 > b6 ? 1 : 0);
   });
   for (const r of ordered) {
     let line = `${nameOf(r.from_entity)} -[${r.type}]-> ${nameOf(r.to_entity)}`;
