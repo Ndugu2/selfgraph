@@ -29,7 +29,7 @@ import { log } from "../src/internal/log.js";
 import { FORMAT_RANGES, MARK_RANGES } from "../src/internal/marks.js";
 import { contextPayload } from "../src/internal/payload.js";
 import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, utf8 } from "../src/internal/py.js";
-import { epochMicros, fromIso, jsonIso, parseIso, pyStrDate, toIso } from "../src/internal/time.js";
+import { epochMicros, epochMicrosBigInt, fromIso, jsonIso, parseIso, pyStrDate, toIso } from "../src/internal/time.js";
 import { lint, relevanceScore } from "../src/maintenance.js";
 import { queryRefusal } from "../src/mcp.js";
 import { type DecisionTrace, type Entity, EntityInput, type Preference, type Relation } from "../src/models.js";
@@ -215,6 +215,11 @@ describe("json.dumps and datetime parity", () => {
     const d = parseIso("2026-11-06T10:00:00.123456+00:00");
     d.setTime(d.getTime() + 1000);
     expect(toIso(d)).toBe("2026-11-06T10:00:01.123000+00:00");
+    const earlier = parseIso("2262-04-11T23:47:16.854000Z");
+    const later = parseIso("2262-04-11T23:47:16.854001Z");
+    expect(epochMicrosBigInt(earlier)).toBe(9223372036854000n);
+    expect(epochMicrosBigInt(later)).toBe(9223372036854001n);
+    expect(epochMicrosBigInt(later) - epochMicrosBigInt(earlier)).toBe(1n);
   });
 });
 

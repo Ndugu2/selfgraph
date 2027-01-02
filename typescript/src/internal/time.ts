@@ -30,6 +30,16 @@ export function epochMicros(d: Date): number {
 }
 
 /**
+ * Microseconds since the Unix epoch as an exact integer, keeping sub-millisecond digits parsed from ISO text.
+ *
+ * @param d (Date): the date.
+ * @return (bigint): the exact epoch microseconds.
+ */
+export function epochMicrosBigInt(d: Date): bigint {
+  return BigInt(d.getTime()) * 1000n + BigInt(microOf(d) % 1000);
+}
+
+/**
  * Extend a time with no sub-millisecond digits to the last microsecond of its millisecond, so a Date and its ISO text read alike.
  *
  * @param d (Date | null): the time, or null.

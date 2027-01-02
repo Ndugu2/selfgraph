@@ -23,7 +23,7 @@ import { loads, loadsStored } from "./internal/json.js";
 import { log } from "./internal/log.js";
 import { MARK_CLASS } from "./internal/marks.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
-import { epochMicros, fromIso, toIso } from "./internal/time.js";
+import { epochMicros, epochMicrosBigInt, fromIso, toIso } from "./internal/time.js";
 import { DECIMAL_CLASS, LETTER_CLASS, lower, WORD_CLASS } from "./internal/unicode.js";
 import {
   L_CHUNK,
@@ -4747,7 +4747,7 @@ async function assemble(
   const rankOf = (id: string): number => seedRank.get(id) ?? seedRank.size;
   const lacking = (id: string): number => (unsourced.has(id) ? 1 : 0);
   const datedRelations = conflicted;
-  const relRank = (r: Relation): [number, number, number, number, number, number, number] => {
+  const relRank = (r: Relation): [number, number, number, number, number, number, bigint] => {
     const a = distOf(r.from_entity);
     const b = distOf(r.to_entity);
     const seed = Math.min(rankOf(r.from_entity), rankOf(r.to_entity));
@@ -4760,13 +4760,21 @@ async function assemble(
       uncertified,
       lacking(r.id),
       unnamed,
-      -epochMicros(ops.effectiveTime(r)),
+      -epochMicrosBigInt(ops.effectiveTime(r)),
     ];
   };
   const ordered = [...relations].sort((x, y) => {
     const [a0, a1, a2, a3, a4, a5, a6] = relRank(x);
     const [b0, b1, b2, b3, b4, b5, b6] = relRank(y);
-    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4 || a5 - b5 || a6 - b6;
+    return (
+      a0 - b0 ||
+      a1 - b1 ||
+      a2 - b2 ||
+      a3 - b3 ||
+      a4 - b4 ||
+      a5 - b5 ||
+      (a6 < b6 ? -1 : a6 > b6 ? 1 : 0)
+    );
   });
   for (const r of ordered) {
     let line = `${nameOf(r.from_entity)} -[${r.type}]-> ${nameOf(r.to_entity)}`;
@@ -4784,11 +4792,11 @@ async function assemble(
   }
 
   const unmarked = (p: Preference): number => (conflicted.has(p.id) ? 0 : 1);
-  const newest = (p: Preference): number => (conflicted.has(p.id) ? -epochMicros(ops.effectiveTime(p)) : 0);
+  const newest = (p: Preference): bigint => (conflicted.has(p.id) ? -epochMicrosBigInt(ops.effectiveTime(p)) : 0n);
   const prefRank = (a: Preference, b: Preference): number =>
     distOf(a.subject_entity) - distOf(b.subject_entity) ||
     unmarked(a) - unmarked(b) ||
-    newest(a) - newest(b) ||
+    (newest(a) < newest(b) ? -1 : newest(a) > newest(b) ? 1 : 0) ||
     lacking(a.id) - lacking(b.id);
   for (const p of [...preferences].sort(prefRank)) {
     const verb = preferenceEdgeType(p.stance).toLowerCase();
@@ -4804,12 +4812,12 @@ async function assemble(
 
   const datedDecisions = datedDecisionIds(decisions);
   const reversedDecision = (d: DecisionTrace): number => (d.status === "reversed" ? 1 : 0);
-  const newestDecision = (d: DecisionTrace): number => -epochMicros(ops.effectiveTime(d));
+  const newestDecision = (d: DecisionTrace): bigint => -epochMicrosBigInt(ops.effectiveTime(d));
   const byDecision = (a: DecisionTrace, b: DecisionTrace): number =>
     nearest(a, dist) - nearest(b, dist) ||
     lacking(a.id) - lacking(b.id) ||
     reversedDecision(a) - reversedDecision(b) ||
-    newestDecision(a) - newestDecision(b);
+    (newestDecision(a) < newestDecision(b) ? -1 : newestDecision(a) > newestDecision(b) ? 1 : 0);
   for (const d of [...decisions].sort(byDecision)) {
     const labels: ContextLabel[] = d.status === "reversed" ? ["reversed"] : [];
     if (unsourced.has(d.id)) labels.push("unsourced");
